@@ -1,0 +1,85 @@
+<!DOCTYPE html>
+<html xmlns:th="http://www.thymeleaf.org" lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <title th:text="${'SecureBank - ' + account.accountNumber}">SecureBank - Account</title>
+    <link rel="stylesheet" th:href="@{/css/style.css}">
+</head>
+<body>
+<header th:replace="~{fragments :: header}"></header>
+
+<main class="container">
+    <p><a th:href="@{/}">&larr; All accounts</a></p>
+    <div th:replace="~{fragments :: flash}"></div>
+
+    <section class="card summary">
+        <div>
+            <h2 th:text="${account.holderName}">Holder</h2>
+            <p class="muted">
+                <span th:text="${account.accountNumber}">SB0000000001</span> &middot;
+                <span class="tag" th:text="${account.accountType}">SAVINGS</span> &middot;
+                <span th:text="${account.email}">email</span>
+            </p>
+        </div>
+        <div class="balance">
+            <span class="muted">Available balance</span>
+            <strong>&#8377; <span th:text="${#numbers.formatDecimal(account.balance, 1, 'COMMA', 2, 'POINT')}">0.00</span></strong>
+        </div>
+    </section>
+
+    <div class="grid three">
+        <section class="card">
+            <h3>Deposit</h3>
+            <form th:action="@{/accounts/{no}/deposit(no=${account.accountNumber})}" method="post" class="form">
+                <input type="number" name="amount" min="0.01" step="0.01" placeholder="Amount" required>
+                <button type="submit">Deposit</button>
+            </form>
+        </section>
+        <section class="card">
+            <h3>Withdraw</h3>
+            <form th:action="@{/accounts/{no}/withdraw(no=${account.accountNumber})}" method="post" class="form">
+                <input type="number" name="amount" min="0.01" step="0.01" placeholder="Amount" required>
+                <button type="submit" class="secondary">Withdraw</button>
+            </form>
+        </section>
+        <section class="card">
+            <h3>Transfer</h3>
+            <form th:action="@{/accounts/{no}/transfer(no=${account.accountNumber})}" method="post" class="form">
+                <input type="text" name="toAccount" placeholder="To account (SB...)" required>
+                <input type="number" name="amount" min="0.01" step="0.01" placeholder="Amount" required>
+                <button type="submit">Transfer</button>
+            </form>
+        </section>
+    </div>
+
+    <section class="card">
+        <h3>Transaction history</h3>
+        <p class="muted" th:if="${#lists.isEmpty(transactions)}">No transactions yet.</p>
+        <table th:unless="${#lists.isEmpty(transactions)}">
+            <thead>
+            <tr>
+                <th>Date</th>
+                <th>Type</th>
+                <th>Description</th>
+                <th class="num">Amount (&#8377;)</th>
+                <th class="num">Balance (&#8377;)</th>
+            </tr>
+            </thead>
+            <tbody>
+            <tr th:each="tx : ${transactions}">
+                <td th:text="${#temporals.format(tx.createdAt, 'dd MMM yyyy, HH:mm')}">01 Jan 2026</td>
+                <td><span class="tag" th:text="${tx.type}">DEPOSIT</span></td>
+                <td th:text="${tx.description}">Description</td>
+                <td class="num" th:classappend="${tx.credit} ? 'credit' : 'debit'"
+                    th:text="${(tx.credit ? '+ ' : '- ') + #numbers.formatDecimal(tx.amount, 1, 'COMMA', 2, 'POINT')}">0.00</td>
+                <td class="num" th:text="${#numbers.formatDecimal(tx.balanceAfter, 1, 'COMMA', 2, 'POINT')}">0.00</td>
+            </tr>
+            </tbody>
+        </table>
+    </section>
+</main>
+
+<footer th:replace="~{fragments :: footer}"></footer>
+</body>
+</html>

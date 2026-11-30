@@ -1,0 +1,18 @@
+<!DOCTYPE html>
+<html xmlns:th="http://www.thymeleaf.org" lang="en">
+<head>
+    <meta charset="UTF-8">
+    <title>SecureBank - Error</title>
+    <link rel="stylesheet" th:href="@{/css/style.css}">
+</head>
+<body>
+<header class="topbar"><a th:href="@{/}" class="brand">&#x1F3E6; SecureBank</a></header>
+<main class="container">
+    <section class="card">
+        <h2>Something went wrong <span class="muted" th:text="${status}">500</span></h2>
+        <p th:text="${error}">Error</p>
+        <p><a th:href="@{/}">&larr; Back to accounts</a></p>
+    </section>
+</main>
+</body>
+</html>

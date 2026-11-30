@@ -1,0 +1,69 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: >
+  SecureBank - optional Phase 8 demo. A small "tools" VPC (172.16.0.0/16) peered with
+  the SecureBank VPC, with routes on both sides. Shows CIDR planning and that peering
+  needs routes (and security group rules) on BOTH sides. Costs nothing while idle.
+
+Parameters:
+  Project:
+    Type: String
+    Default: securebank
+  ToolsCidr:
+    Type: String
+    Default: 172.16.0.0/16
+
+Resources:
+  ToolsVpc:
+    Type: AWS::EC2::VPC
+    Properties:
+      CidrBlock: !Ref ToolsCidr
+      EnableDnsSupport: true
+      EnableDnsHostnames: true
+      Tags: [{ Key: Name, Value: !Sub '${Project}-tools-vpc' }]
+
+  ToolsSubnet:
+    Type: AWS::EC2::Subnet
+    Properties:
+      VpcId: !Ref ToolsVpc
+      CidrBlock: 172.16.1.0/24
+      AvailabilityZone: !Select [0, !GetAZs '']
+      Tags: [{ Key: Name, Value: !Sub '${Project}-tools-subnet' }]
+
+  ToolsRouteTable:
+    Type: AWS::EC2::RouteTable
+    Properties:
+      VpcId: !Ref ToolsVpc
+      Tags: [{ Key: Name, Value: !Sub '${Project}-tools-rt' }]
+
+  ToolsSubnetRt:
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Properties: { SubnetId: !Ref ToolsSubnet, RouteTableId: !Ref ToolsRouteTable }
+
+  Peering:
+    Type: AWS::EC2::VPCPeeringConnection
+    Properties:
+      VpcId: !Ref ToolsVpc
+      PeerVpcId: !ImportValue { 'Fn::Sub': '${Project}-VpcId' }
+      Tags: [{ Key: Name, Value: !Sub '${Project}-tools-to-app' }]
+
+  # Route 1: tools VPC -> app VPC
+  ToolsToApp:
+    Type: AWS::EC2::Route
+    Properties:
+      RouteTableId: !Ref ToolsRouteTable
+      DestinationCidrBlock: !ImportValue { 'Fn::Sub': '${Project}-VpcCidr' }
+      VpcPeeringConnectionId: !Ref Peering
+
+  # Route 2: app VPC (private app subnets) -> tools VPC
+  AppToTools:
+    Type: AWS::EC2::Route
+    Properties:
+      RouteTableId: !ImportValue { 'Fn::Sub': '${Project}-PrivateRouteTable' }
+      DestinationCidrBlock: !Ref ToolsCidr
+      VpcPeeringConnectionId: !Ref Peering
+
+Outputs:
+  PeeringConnectionId:
+    Value: !Ref Peering
+  ToolsVpcId:
+    Value: !Ref ToolsVpc

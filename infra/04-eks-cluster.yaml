@@ -1,0 +1,63 @@
+# SecureBank - Phase 5 Prod cluster (eksctl config).
+# eksctl is the official EKS CLI; under the hood it creates CloudFormation stacks
+# (look for eksctl-securebank-eks-* in the CloudFormation console).
+#
+# Before running: replace the 4 placeholders below with the outputs of the
+# network stack (the runbook prints them with one command):
+#   <APP_SUBNET_A>  <APP_SUBNET_B>  <APP_SG_ID>  and the AZ names if not ap-southeast-2a/2b
+#
+#   eksctl create cluster -f infra/04-eks-cluster.yaml
+apiVersion: eksctl.io/v1alpha5
+kind: ClusterConfig
+
+metadata:
+  name: securebank-eks
+  region: ap-southeast-2
+  # no version pinned: eksctl picks the current default. Pin one (e.g. version: "1.xx")
+  # only if you need to - versions past standard support cost extra per hour.
+  tags:
+    Project: securebank
+
+# Use the VPC from the network stack (private app subnets only)
+vpc:
+  subnets:
+    private:
+      ap-southeast-2a: { id: <APP_SUBNET_A> }
+      ap-southeast-2b: { id: <APP_SUBNET_B> }
+  clusterEndpoints:
+    publicAccess: true      # so kubectl works from your laptop / CloudShell
+    privateAccess: true
+
+# Access entries (API mode) - the CodePipeline role is added in Phase 7
+accessConfig:
+  authenticationMode: API_AND_CONFIG_MAP
+
+iam:
+  withOIDC: true
+
+addons:
+  - name: vpc-cni
+  - name: coredns
+  - name: kube-proxy
+  - name: eks-pod-identity-agent
+
+managedNodeGroups:
+  - name: securebank-ng
+    instanceTypes: ["c7i-flex.large"]   # free-tier eligible; on a paid account t3.medium works too
+    spot: false              # Free plan: On-Demand. On a paid account, spot: true is the cost lesson
+    minSize: 2
+    desiredCapacity: 2
+    maxSize: 2
+    privateNetworking: true  # nodes get no public IPs
+    volumeSize: 20
+    securityGroups:
+      attachIDs: [<APP_SG_ID>]   # app SG -> RDS allows 3306 from it
+    iam:
+      attachPolicyARNs:
+        - arn:aws:iam::aws:policy/AmazonEKSWorkerNodePolicy
+        - arn:aws:iam::aws:policy/AmazonEKS_CNI_Policy
+        - arn:aws:iam::aws:policy/AmazonEC2ContainerRegistryReadOnly
+        - arn:aws:iam::aws:policy/AmazonSSMManagedInstanceCore
+        - arn:aws:iam::aws:policy/CloudWatchAgentServerPolicy
+    labels:
+      app-tier: securebank

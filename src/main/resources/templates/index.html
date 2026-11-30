@@ -1,0 +1,64 @@
+<!DOCTYPE html>
+<html xmlns:th="http://www.thymeleaf.org" lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <title>SecureBank - Accounts</title>
+    <link rel="stylesheet" th:href="@{/css/style.css}">
+</head>
+<body>
+<header th:replace="~{fragments :: header}"></header>
+
+<main class="container">
+    <div th:replace="~{fragments :: flash}"></div>
+
+    <div class="grid">
+        <section class="card">
+            <h2>Accounts</h2>
+            <p class="muted" th:if="${#lists.isEmpty(accounts)}">No accounts yet. Open one using the form.</p>
+            <table th:unless="${#lists.isEmpty(accounts)}">
+                <thead>
+                <tr>
+                    <th>Account No.</th>
+                    <th>Holder</th>
+                    <th>Type</th>
+                    <th class="num">Balance (&#8377;)</th>
+                </tr>
+                </thead>
+                <tbody>
+                <tr th:each="acc : ${accounts}">
+                    <td><a th:href="@{/accounts/{no}(no=${acc.accountNumber})}" th:text="${acc.accountNumber}">SB0000000001</a></td>
+                    <td th:text="${acc.holderName}">Name</td>
+                    <td><span class="tag" th:text="${acc.accountType}">SAVINGS</span></td>
+                    <td class="num" th:text="${#numbers.formatDecimal(acc.balance, 1, 'COMMA', 2, 'POINT')}">0.00</td>
+                </tr>
+                </tbody>
+            </table>
+        </section>
+
+        <section class="card">
+            <h2>Open a new account</h2>
+            <form th:action="@{/accounts}" method="post" class="form">
+                <label>Full name
+                    <input type="text" name="holderName" maxlength="100" required>
+                </label>
+                <label>Email
+                    <input type="email" name="email" maxlength="150" required>
+                </label>
+                <label>Account type
+                    <select name="accountType">
+                        <option th:each="t : ${accountTypes}" th:value="${t}" th:text="${t}">SAVINGS</option>
+                    </select>
+                </label>
+                <label>Initial deposit (&#8377;)
+                    <input type="number" name="initialDeposit" min="0" step="0.01" value="0">
+                </label>
+                <button type="submit">Open account</button>
+            </form>
+        </section>
+    </div>
+</main>
+
+<footer th:replace="~{fragments :: footer}"></footer>
+</body>
+</html>

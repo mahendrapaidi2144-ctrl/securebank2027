@@ -1,0 +1,55 @@
+# CodeBuild recipe for SecureBank (runs inside the Build stage of the pipeline)
+version: 0.2
+
+env:
+  exported-variables:
+    - IMAGE_TAG          # visible in the pipeline as #{BuildVariables.IMAGE_TAG}
+
+phases:
+  install:
+    runtime-versions:
+      java: corretto17
+
+  pre_build:
+    commands:
+      - echo "Logging in to Amazon ECR"
+      - aws ecr get-login-password --region $AWS_DEFAULT_REGION | docker login --username AWS --password-stdin ${ECR_URI%%/*}
+      - COMMIT=${CODEBUILD_RESOLVED_SOURCE_VERSION:-manual}
+      - export IMAGE_TAG=$(echo $COMMIT | cut -c1-7)
+      - echo "Image tag is $IMAGE_TAG"
+
+  build:
+    commands:
+      - echo "Running tests and packaging the WAR"
+      - mvn -B clean package
+      - docker build -t $ECR_URI:$IMAGE_TAG .
+
+  post_build:
+    commands:
+      # Tags are immutable in ECR: a retried build of the same commit reuses the image
+      - REPO_NAME=${ECR_URI#*/}
+      - |
+        if aws ecr describe-images --repository-name "$REPO_NAME" --image-ids imageTag=$IMAGE_TAG >/dev/null 2>&1; then
+          echo "Image $IMAGE_TAG already in ECR - skipping push"
+        else
+          docker push $ECR_URI:$IMAGE_TAG
+        fi
+      # Point the Kubernetes manifest at this exact image for the EKS deploy action
+      - sed -i "s|IMAGE_PLACEHOLDER|$ECR_URI:$IMAGE_TAG|g; s|BUILD_TAG_PLACEHOLDER|$IMAGE_TAG|g" k8s/securebank.yaml
+      - grep "image:" k8s/securebank.yaml
+
+reports:
+  securebank-unit-tests:
+    files: ['target/surefire-reports/*.xml']
+    file-format: JUNITXML
+
+artifacts:
+  files:
+    - target/banking-app.war
+    - appspec.yml
+    - scripts/**/*
+    - k8s/**/*
+
+cache:
+  paths:
+    - '/root/.m2/**/*'

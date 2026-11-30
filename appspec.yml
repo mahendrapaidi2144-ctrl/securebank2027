@@ -1,0 +1,34 @@
+# CodeDeploy instructions for the Dev EC2 instances (Tomcat 10.1)
+version: 0.0
+os: linux
+
+files:
+  - source: target/banking-app.war
+    destination: /opt/securebank/release
+
+permissions:
+  - object: /opt/securebank
+    owner: tomcat
+    group: tomcat
+
+hooks:
+  ApplicationStop:
+    - location: scripts/stop_server.sh
+      timeout: 120
+      runas: root
+  BeforeInstall:
+    - location: scripts/before_install.sh
+      timeout: 120
+      runas: root
+  AfterInstall:
+    - location: scripts/after_install.sh
+      timeout: 180
+      runas: root
+  ApplicationStart:
+    - location: scripts/start_server.sh
+      timeout: 120
+      runas: root
+  ValidateService:
+    - location: scripts/validate.sh
+      timeout: 300
+      runas: root

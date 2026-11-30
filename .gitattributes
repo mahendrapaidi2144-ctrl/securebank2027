@@ -1,0 +1,6 @@
+# Keep Linux line endings even when the repo is edited on Windows.
+# CRLF endings break the CodeDeploy hook scripts ("bad interpreter").
+* text=auto eol=lf
+*.sh text eol=lf
+*.war binary
+*.jar binary

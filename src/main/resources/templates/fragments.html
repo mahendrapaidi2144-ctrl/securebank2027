@@ -1,0 +1,26 @@
+<!DOCTYPE html>
+<html xmlns:th="http://www.thymeleaf.org">
+<body>
+
+<!-- Top bar with environment badge, version and host (used on every page) -->
+<header th:fragment="header" class="topbar">
+    <a th:href="@{/}" class="brand">&#x1F3E6; SecureBank</a>
+    <div class="meta">
+        <span class="env" th:classappend="${'env-' + #strings.toLowerCase(appEnv)}" th:text="${appEnv}">LOCAL</span>
+        <span>v<span th:text="${appVersion}">1.0.0</span></span>
+        <span title="EC2 instance / Kubernetes pod serving this page">host: <b th:text="${hostName}">host</b></span>
+    </div>
+</header>
+
+<!-- Success / error messages after an action -->
+<div th:fragment="flash">
+    <div class="alert success" th:if="${success}" th:text="${success}">Done</div>
+    <div class="alert error" th:if="${error}" th:text="${error}">Error</div>
+</div>
+
+<footer th:fragment="footer" class="footer">
+    SecureBank &middot; AWS-native DevOps project &middot; built <span th:text="${buildTime}">-</span>
+</footer>
+
+</body>
+</html>

@@ -1,0 +1,294 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: >
+  SecureBank - Phase 4 Dev environment. ALB + target group, launch template
+  (Amazon Linux 2023, Java 17, Tomcat 10.1, CodeDeploy agent), Auto Scaling Group
+  in the private app subnets, CodeDeploy application + deployment group,
+  SNS alerts topic and a CPU alarm.
+
+Parameters:
+  Project:
+    Type: String
+    Default: securebank
+  AlertEmail:
+    Type: String
+    Description: Email for alarm and approval notifications (confirm the subscription mail)
+  InstanceType:
+    Type: String
+    Default: t3.small
+    AllowedValues: [t3.micro, t3.small, c7i-flex.large, m7i-flex.large]   # free-plan, x86 (matches the AMI)
+  MinSize:
+    Type: Number
+    Default: 2
+  DesiredCapacity:
+    Type: Number
+    Default: 2
+  MaxSize:
+    Type: Number
+    Default: 3
+  TomcatVersion:
+    Type: String
+    Default: 10.1.34
+  LatestAmiId:
+    Type: AWS::SSM::Parameter::Value<AWS::EC2::Image::Id>
+    Default: /aws/service/ami-amazon-linux-latest/al2023-ami-kernel-default-x86_64
+
+Resources:
+  # ---------------- IAM: instance role (EC2) ----------------
+  InstanceRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub '${Project}-dev-ec2-role'
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal: { Service: ec2.amazonaws.com }
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - arn:aws:iam::aws:policy/AmazonSSMManagedInstanceCore   # Session Manager
+        - arn:aws:iam::aws:policy/CloudWatchAgentServerPolicy
+      Policies:
+        - PolicyName: securebank-dev-app
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Sid: ReadPipelineArtifacts      # CodeDeploy agent downloads the revision
+                Effect: Allow
+                Action: [s3:GetObject, s3:GetObjectVersion, s3:ListBucket]
+                Resource:
+                  - !Sub
+                    - 'arn:aws:s3:::${Bucket}'
+                    - Bucket: !ImportValue { 'Fn::Sub': '${Project}-ArtifactBucket' }
+                  - !Sub
+                    - 'arn:aws:s3:::${Bucket}/*'
+                    - Bucket: !ImportValue { 'Fn::Sub': '${Project}-ArtifactBucket' }
+              - Sid: ReadCodeDeployAgentInstaller
+                Effect: Allow
+                Action: [s3:GetObject]
+                Resource: !Sub 'arn:aws:s3:::aws-codedeploy-${AWS::Region}/*'
+              - Sid: ReadDbSettings
+                Effect: Allow
+                Action: [ssm:GetParameter, ssm:GetParameters, ssm:GetParametersByPath]
+                Resource: !Sub 'arn:aws:ssm:${AWS::Region}:${AWS::AccountId}:parameter/${Project}/*'
+              - Sid: DecryptSecureString
+                Effect: Allow
+                Action: kms:Decrypt
+                Resource: '*'
+                Condition:
+                  StringEquals: { 'kms:ViaService': !Sub 'ssm.${AWS::Region}.amazonaws.com' }
+
+  InstanceProfile:
+    Type: AWS::IAM::InstanceProfile
+    Properties:
+      Roles: [!Ref InstanceRole]
+
+  # ---------------- Load balancer ----------------
+  Alb:
+    Type: AWS::ElasticLoadBalancingV2::LoadBalancer
+    Properties:
+      Name: !Sub '${Project}-dev-alb'
+      Scheme: internet-facing
+      Subnets: !Split [',', !ImportValue { 'Fn::Sub': '${Project}-PublicSubnets' }]
+      SecurityGroups: [!ImportValue { 'Fn::Sub': '${Project}-AlbSg' }]
+
+  TargetGroup:
+    Type: AWS::ElasticLoadBalancingV2::TargetGroup
+    Properties:
+      Name: !Sub '${Project}-dev-tg'
+      VpcId: !ImportValue { 'Fn::Sub': '${Project}-VpcId' }
+      Protocol: HTTP
+      Port: 8080
+      TargetType: instance
+      HealthCheckPath: /actuator/health
+      HealthCheckIntervalSeconds: 15
+      HealthyThresholdCount: 2
+      UnhealthyThresholdCount: 3
+      TargetGroupAttributes:
+        - { Key: deregistration_delay.timeout_seconds, Value: '30' }
+
+  HttpListener:
+    Type: AWS::ElasticLoadBalancingV2::Listener
+    Properties:
+      LoadBalancerArn: !Ref Alb
+      Port: 80
+      Protocol: HTTP
+      DefaultActions:
+        - Type: forward
+          TargetGroupArn: !Ref TargetGroup
+
+  # ---------------- Launch template + ASG ----------------
+  LaunchTemplate:
+    Type: AWS::EC2::LaunchTemplate
+    Properties:
+      LaunchTemplateName: !Sub '${Project}-dev-lt'
+      LaunchTemplateData:
+        ImageId: !Ref LatestAmiId
+        InstanceType: !Ref InstanceType
+        IamInstanceProfile: { Arn: !GetAtt InstanceProfile.Arn }
+        SecurityGroupIds: [!ImportValue { 'Fn::Sub': '${Project}-AppSg' }]
+        MetadataOptions: { HttpTokens: required }      # IMDSv2 only
+        TagSpecifications:
+          - ResourceType: instance
+            Tags:
+              - { Key: Name, Value: !Sub '${Project}-dev' }
+              - { Key: Project, Value: !Ref Project }
+        UserData:
+          Fn::Base64: !Sub |
+            #!/bin/bash
+            set -euxo pipefail
+            dnf install -y java-17-amazon-corretto-headless ruby wget tar
+            # --- Tomcat ${TomcatVersion} ---
+            useradd -r -m -d /opt/tomcat -s /sbin/nologin tomcat || true
+            cd /tmp
+            wget -q https://archive.apache.org/dist/tomcat/tomcat-10/v${TomcatVersion}/bin/apache-tomcat-${TomcatVersion}.tar.gz
+            tar -xzf apache-tomcat-${TomcatVersion}.tar.gz -C /opt/tomcat --strip-components=1
+            rm -rf /opt/tomcat/webapps/*
+            chown -R tomcat:tomcat /opt/tomcat
+            cat > /etc/systemd/system/tomcat.service <<'EOF'
+            [Unit]
+            Description=Apache Tomcat (SecureBank)
+            After=network.target
+            [Service]
+            Type=forking
+            User=tomcat
+            Group=tomcat
+            Environment=JAVA_HOME=/usr/lib/jvm/java-17-amazon-corretto
+            Environment=CATALINA_HOME=/opt/tomcat
+            ExecStart=/opt/tomcat/bin/startup.sh
+            ExecStop=/opt/tomcat/bin/shutdown.sh
+            Restart=on-failure
+            [Install]
+            WantedBy=multi-user.target
+            EOF
+            systemctl daemon-reload
+            systemctl enable tomcat
+            # --- CodeDeploy agent ---
+            wget -q https://aws-codedeploy-${AWS::Region}.s3.${AWS::Region}.amazonaws.com/latest/install
+            chmod +x ./install
+            ./install auto
+            systemctl enable --now codedeploy-agent
+
+  AutoScalingGroup:
+    Type: AWS::AutoScaling::AutoScalingGroup
+    Properties:
+      AutoScalingGroupName: !Sub '${Project}-dev-asg'
+      LaunchTemplate:
+        LaunchTemplateId: !Ref LaunchTemplate
+        Version: !GetAtt LaunchTemplate.LatestVersionNumber
+      MinSize: !Ref MinSize
+      DesiredCapacity: !Ref DesiredCapacity
+      MaxSize: !Ref MaxSize
+      VPCZoneIdentifier: !Split [',', !ImportValue { 'Fn::Sub': '${Project}-AppSubnets' }]
+      TargetGroupARNs: [!Ref TargetGroup]
+      # EC2 health checks until the first deployment; switch to ELB afterwards (runbook Phase 7)
+      HealthCheckType: EC2
+      HealthCheckGracePeriod: 300
+      Tags:
+        - { Key: Project, Value: !Ref Project, PropagateAtLaunch: true }
+
+  CpuTargetTracking:
+    Type: AWS::AutoScaling::ScalingPolicy
+    Properties:
+      AutoScalingGroupName: !Ref AutoScalingGroup
+      PolicyType: TargetTrackingScaling
+      TargetTrackingConfiguration:
+        PredefinedMetricSpecification: { PredefinedMetricType: ASGAverageCPUUtilization }
+        TargetValue: 50
+
+  # ---------------- Alerts ----------------
+  AlertsTopic:
+    Type: AWS::SNS::Topic
+    Properties:
+      TopicName: !Sub '${Project}-alerts'
+      Subscription:
+        - { Protocol: email, Endpoint: !Ref AlertEmail }
+
+  HighCpuAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub '${Project}-dev-high-cpu'
+      AlarmDescription: Dev ASG average CPU above 70% for 10 minutes
+      Namespace: AWS/EC2
+      MetricName: CPUUtilization
+      Dimensions: [{ Name: AutoScalingGroupName, Value: !Ref AutoScalingGroup }]
+      Statistic: Average
+      Period: 300
+      EvaluationPeriods: 2
+      Threshold: 70
+      ComparisonOperator: GreaterThanThreshold
+      AlarmActions: [!Ref AlertsTopic]
+      OKActions: [!Ref AlertsTopic]
+
+  UnhealthyHostsAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub '${Project}-dev-unhealthy-hosts'
+      AlarmDescription: At least one Dev target is failing the ALB health check
+      Namespace: AWS/ApplicationELB
+      MetricName: UnHealthyHostCount
+      Dimensions:
+        - { Name: TargetGroup, Value: !GetAtt TargetGroup.TargetGroupFullName }
+        - { Name: LoadBalancer, Value: !GetAtt Alb.LoadBalancerFullName }
+      Statistic: Maximum
+      Period: 60
+      EvaluationPeriods: 3
+      Threshold: 0
+      ComparisonOperator: GreaterThanThreshold
+      TreatMissingData: notBreaching
+      AlarmActions: [!Ref AlertsTopic]
+
+  # ---------------- CodeDeploy ----------------
+  CodeDeployServiceRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub '${Project}-codedeploy-role'
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal: { Service: codedeploy.amazonaws.com }
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - arn:aws:iam::aws:policy/service-role/AWSCodeDeployRole
+
+  CodeDeployApp:
+    Type: AWS::CodeDeploy::Application
+    Properties:
+      ApplicationName: !Sub '${Project}-dev'
+      ComputePlatform: Server
+
+  DeploymentGroup:
+    Type: AWS::CodeDeploy::DeploymentGroup
+    Properties:
+      ApplicationName: !Ref CodeDeployApp
+      DeploymentGroupName: !Sub '${Project}-dev-dg'
+      ServiceRoleArn: !GetAtt CodeDeployServiceRole.Arn
+      AutoScalingGroups: [!Ref AutoScalingGroup]
+      DeploymentConfigName: CodeDeployDefault.OneAtATime
+      DeploymentStyle:
+        DeploymentType: IN_PLACE
+        DeploymentOption: WITH_TRAFFIC_CONTROL     # take each instance out of the ALB while it updates
+      LoadBalancerInfo:
+        TargetGroupInfoList:
+          - Name: !GetAtt TargetGroup.TargetGroupName
+      AutoRollbackConfiguration:
+        Enabled: true
+        Events: [DEPLOYMENT_FAILURE]
+
+Outputs:
+  AlbDnsName:
+    Description: Open http://<this> in a browser after the first deployment
+    Value: !GetAtt Alb.DNSName
+  AlbHostedZoneId:
+    Value: !GetAtt Alb.CanonicalHostedZoneID
+  AsgName:
+    Value: !Ref AutoScalingGroup
+  CodeDeployApplication:
+    Value: !Ref CodeDeployApp
+    Export: { Name: !Sub '${Project}-CodeDeployApp' }
+  DeploymentGroupName:
+    Value: !Ref DeploymentGroup
+    Export: { Name: !Sub '${Project}-DeploymentGroup' }
+  AlertsTopicArn:
+    Value: !Ref AlertsTopic
+    Export: { Name: !Sub '${Project}-AlertsTopic' }

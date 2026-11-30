@@ -1,0 +1,265 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: >
+  SecureBank - Phases 6 and 7. CodeBuild project and a CodePipeline V2 pipeline:
+  CodeCommit -> CodeBuild -> CodeDeploy (Dev ASG) -> Manual approval -> EKS (Prod).
+  A push to main starts the pipeline through an EventBridge rule.
+
+Parameters:
+  Project:
+    Type: String
+    Default: securebank
+  RepositoryName:
+    Type: String
+    Default: securebank-app
+  BranchName:
+    Type: String
+    Default: main
+  EksClusterName:
+    Type: String
+    Default: securebank-eks
+  K8sNamespace:
+    Type: String
+    Default: securebank
+
+Resources:
+  # ======================= CodeBuild =======================
+  CodeBuildRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub '${Project}-codebuild-role'
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal: { Service: codebuild.amazonaws.com }
+            Action: sts:AssumeRole
+      Policies:
+        - PolicyName: securebank-codebuild
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Sid: Logs
+                Effect: Allow
+                Action: [logs:CreateLogGroup, logs:CreateLogStream, logs:PutLogEvents]
+                Resource: !Sub 'arn:aws:logs:${AWS::Region}:${AWS::AccountId}:log-group:/aws/codebuild/${Project}-build*'
+              - Sid: Artifacts
+                Effect: Allow
+                Action: [s3:GetObject, s3:GetObjectVersion, s3:PutObject, s3:GetBucketLocation]
+                Resource: !Sub
+                  - 'arn:aws:s3:::${Bucket}/*'
+                  - Bucket: !ImportValue { 'Fn::Sub': '${Project}-ArtifactBucket' }
+              - Sid: EcrLogin
+                Effect: Allow
+                Action: ecr:GetAuthorizationToken
+                Resource: '*'
+              - Sid: EcrPush
+                Effect: Allow
+                Action:
+                  - ecr:BatchCheckLayerAvailability
+                  - ecr:InitiateLayerUpload
+                  - ecr:UploadLayerPart
+                  - ecr:CompleteLayerUpload
+                  - ecr:PutImage
+                  - ecr:BatchGetImage
+                  - ecr:GetDownloadUrlForLayer
+                  - ecr:DescribeImages
+                Resource: !Sub
+                  - 'arn:aws:ecr:${AWS::Region}:${AWS::AccountId}:repository/${Repo}'
+                  - Repo: !ImportValue { 'Fn::Sub': '${Project}-EcrName' }
+              - Sid: TestReports
+                Effect: Allow
+                Action:
+                  - codebuild:CreateReportGroup
+                  - codebuild:CreateReport
+                  - codebuild:UpdateReport
+                  - codebuild:BatchPutTestCases
+                Resource: !Sub 'arn:aws:codebuild:${AWS::Region}:${AWS::AccountId}:report-group/${Project}-build-*'
+
+  BuildProject:
+    Type: AWS::CodeBuild::Project
+    Properties:
+      Name: !Sub '${Project}-build'
+      ServiceRole: !GetAtt CodeBuildRole.Arn
+      Source: { Type: CODEPIPELINE, BuildSpec: buildspec.yml }
+      Artifacts: { Type: CODEPIPELINE }
+      Environment:
+        Type: LINUX_CONTAINER
+        ComputeType: BUILD_GENERAL1_SMALL
+        Image: aws/codebuild/amazonlinux-x86_64-standard:5.0
+        PrivilegedMode: true          # required for docker build
+        EnvironmentVariables:
+          - Name: ECR_URI
+            Value: !ImportValue { 'Fn::Sub': '${Project}-EcrUri' }
+      TimeoutInMinutes: 20
+      Cache: { Type: LOCAL, Modes: [LOCAL_DOCKER_LAYER_CACHE, LOCAL_CUSTOM_CACHE] }
+      LogsConfig:
+        CloudWatchLogs: { Status: ENABLED }
+
+  # ======================= CodePipeline =======================
+  PipelineRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub '${Project}-pipeline-role'
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal: { Service: codepipeline.amazonaws.com }
+            Action: sts:AssumeRole
+      Policies:
+        - PolicyName: securebank-pipeline
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Sid: Artifacts
+                Effect: Allow
+                Action: [s3:GetObject, s3:GetObjectVersion, s3:PutObject, s3:GetBucketVersioning, s3:GetBucketLocation, s3:ListBucket]
+                Resource:
+                  - !Sub
+                    - 'arn:aws:s3:::${Bucket}'
+                    - Bucket: !ImportValue { 'Fn::Sub': '${Project}-ArtifactBucket' }
+                  - !Sub
+                    - 'arn:aws:s3:::${Bucket}/*'
+                    - Bucket: !ImportValue { 'Fn::Sub': '${Project}-ArtifactBucket' }
+              - Sid: Source
+                Effect: Allow
+                Action: [codecommit:GetBranch, codecommit:GetCommit, codecommit:GetRepository, codecommit:UploadArchive, codecommit:GetUploadArchiveStatus, codecommit:CancelUploadArchive]
+                Resource: !Sub 'arn:aws:codecommit:${AWS::Region}:${AWS::AccountId}:${RepositoryName}'
+              - Sid: Build
+                Effect: Allow
+                Action: [codebuild:StartBuild, codebuild:BatchGetBuilds]
+                Resource: !GetAtt BuildProject.Arn
+              - Sid: DeployDev
+                Effect: Allow
+                Action:
+                  - codedeploy:CreateDeployment
+                  - codedeploy:GetDeployment
+                  - codedeploy:GetDeploymentConfig
+                  - codedeploy:GetApplication
+                  - codedeploy:GetApplicationRevision
+                  - codedeploy:RegisterApplicationRevision
+                Resource: '*'
+              - Sid: Approval
+                Effect: Allow
+                Action: sns:Publish
+                Resource: !ImportValue { 'Fn::Sub': '${Project}-AlertsTopic' }
+              - Sid: DeployProdEks
+                Effect: Allow
+                Action: eks:DescribeCluster
+                Resource: !Sub 'arn:aws:eks:${AWS::Region}:${AWS::AccountId}:cluster/${EksClusterName}'
+              - Sid: DeployProdNetworking     # the EKS action runs managed compute in your VPC
+                Effect: Allow
+                Action:
+                  - ec2:CreateNetworkInterface
+                  - ec2:CreateNetworkInterfacePermission
+                  - ec2:DescribeDhcpOptions
+                  - ec2:DescribeNetworkInterfaces
+                  - ec2:DeleteNetworkInterface
+                  - ec2:DescribeSubnets
+                  - ec2:DescribeSecurityGroups
+                  - ec2:DescribeVpcs
+                  - ec2:DescribeRouteTables
+                Resource: '*'
+              - Sid: DeployProdLogs
+                Effect: Allow
+                Action: [logs:CreateLogGroup, logs:CreateLogStream, logs:PutLogEvents]
+                Resource:
+                  - !Sub 'arn:aws:logs:${AWS::Region}:${AWS::AccountId}:log-group:/aws/codepipeline/${Project}-pipeline'
+                  - !Sub 'arn:aws:logs:${AWS::Region}:${AWS::AccountId}:log-group:/aws/codepipeline/${Project}-pipeline:*'
+
+  Pipeline:
+    Type: AWS::CodePipeline::Pipeline
+    Properties:
+      Name: !Sub '${Project}-pipeline'
+      PipelineType: V2
+      ExecutionMode: QUEUED
+      RoleArn: !GetAtt PipelineRole.Arn
+      ArtifactStore:
+        Type: S3
+        Location: !ImportValue { 'Fn::Sub': '${Project}-ArtifactBucket' }
+      Stages:
+        - Name: Source
+          Actions:
+            - Name: CodeCommit
+              ActionTypeId: { Category: Source, Owner: AWS, Provider: CodeCommit, Version: '1' }
+              Configuration:
+                RepositoryName: !Ref RepositoryName
+                BranchName: !Ref BranchName
+                PollForSourceChanges: false     # EventBridge rule below starts the pipeline
+                OutputArtifactFormat: CODE_ZIP
+              OutputArtifacts: [{ Name: SourceOutput }]
+        - Name: Build
+          Actions:
+            - Name: TestPackageImage
+              ActionTypeId: { Category: Build, Owner: AWS, Provider: CodeBuild, Version: '1' }
+              Configuration: { ProjectName: !Ref BuildProject }
+              InputArtifacts: [{ Name: SourceOutput }]
+              OutputArtifacts: [{ Name: BuildOutput }]
+              Namespace: BuildVariables
+        - Name: DeployDev
+          Actions:
+            - Name: CodeDeployToAsg
+              ActionTypeId: { Category: Deploy, Owner: AWS, Provider: CodeDeploy, Version: '1' }
+              Configuration:
+                ApplicationName: !ImportValue { 'Fn::Sub': '${Project}-CodeDeployApp' }
+                DeploymentGroupName: !ImportValue { 'Fn::Sub': '${Project}-DeploymentGroup' }
+              InputArtifacts: [{ Name: BuildOutput }]
+        - Name: ApproveProd
+          Actions:
+            - Name: ManualApproval
+              ActionTypeId: { Category: Approval, Owner: AWS, Provider: Manual, Version: '1' }
+              Configuration:
+                NotificationArn: !ImportValue { 'Fn::Sub': '${Project}-AlertsTopic' }
+                CustomData: 'Dev is updated with image tag #{BuildVariables.IMAGE_TAG}. Test the Dev ALB, then approve to release to Prod (EKS).'
+        - Name: DeployProd
+          Actions:
+            - Name: EksDeploy
+              ActionTypeId: { Category: Deploy, Owner: AWS, Provider: EKS, Version: '1' }
+              Configuration:
+                ClusterName: !Ref EksClusterName
+                ManifestFiles: k8s/securebank.yaml
+                Namespace: !Ref K8sNamespace
+              InputArtifacts: [{ Name: BuildOutput }]
+
+  # ======================= Trigger: push to main =======================
+  EventsRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal: { Service: events.amazonaws.com }
+            Action: sts:AssumeRole
+      Policies:
+        - PolicyName: start-pipeline
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action: codepipeline:StartPipelineExecution
+                Resource: !Sub 'arn:aws:codepipeline:${AWS::Region}:${AWS::AccountId}:${Pipeline}'
+
+  PushToMainRule:
+    Type: AWS::Events::Rule
+    Properties:
+      Name: !Sub '${Project}-push-to-main'
+      EventPattern:
+        source: [aws.codecommit]
+        detail-type: [CodeCommit Repository State Change]
+        resources: [!Sub 'arn:aws:codecommit:${AWS::Region}:${AWS::AccountId}:${RepositoryName}']
+        detail:
+          event: [referenceCreated, referenceUpdated]
+          referenceType: [branch]
+          referenceName: [!Ref BranchName]
+      Targets:
+        - Id: pipeline
+          Arn: !Sub 'arn:aws:codepipeline:${AWS::Region}:${AWS::AccountId}:${Pipeline}'
+          RoleArn: !GetAtt EventsRole.Arn
+
+Outputs:
+  PipelineName:
+    Value: !Ref Pipeline
+  PipelineRoleArn:
+    Description: Add this role as an EKS access entry (runbook Phase 7)
+    Value: !GetAtt PipelineRole.Arn

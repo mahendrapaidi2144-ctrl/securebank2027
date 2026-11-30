@@ -1,0 +1,122 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: >
+  SecureBank - Phase 3 data stack (Free plan, single Region). RDS MySQL in the private DB subnets, ECR repository,
+  pipeline artifact bucket and non-secret SSM parameters. The DB password is read from
+  the SecureString parameter /securebank/db/password, which you create BEFORE this stack.
+
+Parameters:
+  Project:
+    Type: String
+    Default: securebank
+  DbInstanceClass:
+    Type: String
+    Default: db.t3.micro
+    AllowedValues: [db.t3.micro, db.t4g.micro]     # free-plan eligible classes
+  DbName:
+    Type: String
+    Default: bankdb
+  DbUsername:
+    Type: String
+    Default: bankadmin
+  BackupRetentionDays:
+    Type: Number
+    Default: 1
+    MinValue: 0
+    MaxValue: 1
+    Description: Free plan allows at most 1 day of automated backups
+
+Resources:
+  DbSubnetGroup:
+    Type: AWS::RDS::DBSubnetGroup
+    Properties:
+      DBSubnetGroupDescription: SecureBank private DB subnets
+      SubnetIds: !Split [',', !ImportValue { 'Fn::Sub': '${Project}-DbSubnets' }]
+
+  Database:
+    Type: AWS::RDS::DBInstance
+    DeletionPolicy: Delete             # lab: no leftover snapshot; Phase 8 teaches snapshots by hand
+    UpdateReplacePolicy: Delete
+    Properties:
+      DBInstanceIdentifier: !Sub '${Project}-db'
+      Engine: mysql
+      EngineVersion: '8.4'
+      DBInstanceClass: !Ref DbInstanceClass
+      AllocatedStorage: '20'
+      StorageType: gp3
+      StorageEncrypted: true
+      MultiAZ: false                     # Free plan: single-AZ
+      DBName: !Ref DbName
+      MasterUsername: !Ref DbUsername
+      # Dynamic reference: CloudFormation reads the SecureString at deploy time.
+      # The password never appears in the template, the console or Git.
+      MasterUserPassword: !Sub '{{resolve:ssm-secure:/${Project}/db/password}}'
+      DBSubnetGroupName: !Ref DbSubnetGroup
+      VPCSecurityGroups: [!ImportValue { 'Fn::Sub': '${Project}-DbSg' }]
+      PubliclyAccessible: false
+      BackupRetentionPeriod: !Ref BackupRetentionDays
+      DeleteAutomatedBackups: true
+      Tags: [{ Key: Project, Value: !Ref Project }]
+
+  # Non-secret connection settings (String). The password is the SecureString you created.
+  DbHostParam:
+    Type: AWS::SSM::Parameter
+    Properties:
+      Name: !Sub '/${Project}/db/host'
+      Type: String
+      Value: !GetAtt Database.Endpoint.Address
+  DbNameParam:
+    Type: AWS::SSM::Parameter
+    Properties:
+      Name: !Sub '/${Project}/db/name'
+      Type: String
+      Value: !Ref DbName
+  DbUserParam:
+    Type: AWS::SSM::Parameter
+    Properties:
+      Name: !Sub '/${Project}/db/username'
+      Type: String
+      Value: !Ref DbUsername
+
+  EcrRepository:
+    Type: AWS::ECR::Repository
+    Properties:
+      RepositoryName: !Sub '${Project}/banking-app'
+      ImageScanningConfiguration: { ScanOnPush: true }
+      ImageTagMutability: IMMUTABLE
+      EmptyOnDelete: true
+      LifecyclePolicy:
+        LifecyclePolicyText: |
+          {"rules":[{"rulePriority":1,"description":"Keep last 10 images",
+            "selection":{"tagStatus":"any","countType":"imageCountMoreThan","countNumber":10},
+            "action":{"type":"expire"}}]}
+
+  ArtifactBucket:
+    Type: AWS::S3::Bucket
+    Properties:
+      BucketName: !Sub '${Project}-artifacts-${AWS::AccountId}-${AWS::Region}'
+      VersioningConfiguration: { Status: Enabled }
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        BlockPublicPolicy: true
+        IgnorePublicAcls: true
+        RestrictPublicBuckets: true
+      LifecycleConfiguration:
+        Rules:
+          - Id: expire-old-artifacts
+            Status: Enabled
+            ExpirationInDays: 30
+            NoncurrentVersionExpiration: { NoncurrentDays: 7 }
+
+Outputs:
+  DbEndpoint:
+    Value: !GetAtt Database.Endpoint.Address
+    Export: { Name: !Sub '${Project}-DbEndpoint' }
+  EcrRepositoryUri:
+    Value: !GetAtt EcrRepository.RepositoryUri
+    Export: { Name: !Sub '${Project}-EcrUri' }
+  EcrRepositoryName:
+    Value: !Ref EcrRepository
+    Export: { Name: !Sub '${Project}-EcrName' }
+  ArtifactBucketName:
+    Value: !Ref ArtifactBucket
+    Export: { Name: !Sub '${Project}-ArtifactBucket' }
